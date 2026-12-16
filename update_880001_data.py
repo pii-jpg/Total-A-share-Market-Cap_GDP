@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """把通达信 880001（A 股总市值，每点 100 亿元）更新到最新交易日。
 
 取数
@@ -21,9 +20,10 @@
 
 import argparse
 import asyncio
+import itertools
 import json
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from pytdxdata import TdxData
@@ -65,10 +65,25 @@ async def fetch_bars():
     return rows
 
 
+def market_closed(day):
+    """当日行情是否已经可以当作收盘价。
+
+    15:05 之前一律不写：已存在的交易日一律不动，盘中的点位一旦写进去就再也改不回来了。
+    非当日的历史日不受影响。
+    """
+    if day != date.today().isoformat():
+        return True
+    now = datetime.now()
+    return now.hour * 60 + now.minute >= 15 * 60 + 5
+
+
 def build_new_rows(bars, last):
     new_rows = []
     for day in sorted(bars):
         if day <= last["date"]:
+            continue
+        if not market_closed(day):
+            print(f"{day} 未收盘（现在 {datetime.now():%H:%M}），本轮不写入")
             continue
         close = bars[day]["close"]
         if not 1000 <= close <= 50000:
@@ -79,7 +94,7 @@ def build_new_rows(bars, last):
     if new_rows:
         if (date.today() - date.fromisoformat(new_rows[-1]["date"])).days > 7:
             raise SystemExit(f"最新交易日过旧：{new_rows[-1]['date']}")
-        if any(a["date"] >= b["date"] for a, b in zip(new_rows, new_rows[1:])):
+        if any(a["date"] >= b["date"] for a, b in itertools.pairwise(new_rows)):
             raise SystemExit("新增交易日未严格递增")
     return new_rows
 
@@ -112,13 +127,14 @@ async def main():
 
     if args.generate:
         import subprocess
-        subprocess.run([sys.executable, "-B", str(GENERATOR)], cwd=str(ROOT), check=True)
+        # 放到线程里跑：阻塞调用占住事件循环没有意义，主流程也只等它一件事
+        await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-B", str(GENERATOR)], cwd=str(ROOT), check=True
+        )
 
 
 if __name__ == "__main__":
     for stream in (sys.stdout, sys.stderr):
-        try:
+        if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
     asyncio.run(main())

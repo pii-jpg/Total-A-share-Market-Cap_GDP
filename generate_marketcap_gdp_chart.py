@@ -3,9 +3,8 @@ import html as html_module
 import json
 import math
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parent
 RAW_PATH = ROOT / "marketcap_gdp_raw.json"
@@ -94,6 +93,8 @@ FED_RATE_STEPS = [
     ("2025-09-17", 4.25),
     ("2025-10-29", 4.00),
     ("2025-12-10", 3.75),
+    ("2026-09-16", 4.00),
+    ("2026-12-10", 4.25),
 ]
 
 # Concise summaries of the policy background stated in the corresponding FOMC
@@ -151,6 +152,8 @@ FED_RATE_REASONS = {
     "2025-09-17": "就业增长放缓、失业率上行，通胀仍略高；就业下行风险上升",
     "2025-10-29": "就业增长放缓、失业率上升风险加大；继续降息支持最大就业",
     "2025-12-10": "就业增长低迷、失业率上行风险上升，通胀仍偏高；继续平衡双重使命",
+    "2026-09-16": "通胀仍高于2%且价格压力持续，就业增长保持稳健；2023年7月以来首次加息，12票一致通过",
+    "2026-12-10": "经济活动强劲扩张、通胀仍处高位；本次加息支持通胀及时回归2%，12票一致通过",
 }
 
 BULL_MARKET_STAGES = [
@@ -207,7 +210,7 @@ def fmt_pct_value(value, digits=1):
 def fmt_rate_value(value, digits=2):
     if value is None:
         return ""
-    quantum = Decimal("1").scaleb(-digits)
+    quantum = Decimal(1).scaleb(-digits)
     rounded = Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP)
     return f"{rounded:.{digits}f}%"
 
@@ -228,7 +231,7 @@ def nice_ticks(max_value, target=7):
         if raw_step <= step:
             break
     top = math.ceil(max_value / step) * step
-    count = int(round(top / step))
+    count = round(top / step)
     return [i * step for i in range(count + 1)]
 
 
@@ -892,8 +895,100 @@ def make_svg(rows):
     return "\n".join(elems)
 
 
+# 本地服务端口，与 serve_chart.py 的默认端口保持一致
+API_BASE = "http://127.0.0.1:8792"
+
+AUTO_UPDATE_JS = r"""<script>
+(function () {
+  var API = "__API__";
+  var PAGE_DATE = "__PAGE_DATE__";
+  var KEY = "mc_gdp_auto_update_v1";
+  var PERIOD = 5 * 60 * 1000;
+  var POLL = 2000;
+  var btn = document.getElementById("autoBtn");
+  var label = document.getElementById("autoState");
+  var on = false, timer = null, pollTimer = null;
+
+  function say(text, warn) {
+    label.textContent = text;
+    label.className = "auto-state" + (warn ? " warn" : "");
+  }
+  function paint() {
+    btn.textContent = "自动更新：" + (on ? "开" : "关");
+    btn.className = "auto-btn" + (on ? " on" : "");
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  function reflect(s) {
+    var when = s.last_success_text ? " · 上次更新 " + s.last_success_text : "";
+    var note = s.msg ? "（" + s.msg + "）" : "";
+    say("数据截至 " + (s.latest || PAGE_DATE) + note + when);
+  }
+  function stopPolling() { if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } }
+
+  function poll() {
+    if (!on) return;
+    stopPolling();
+    fetch(API + "/api/status", {cache: "no-store"})
+      .then(function (r) { return r.json(); })
+      .then(function (s) {
+        if (!on) return;
+        if (s.running) { say("更新中…"); pollTimer = setTimeout(poll, POLL); return; }
+        if (s.last_error) { say("更新失败：" + s.last_error, true); return; }
+        if (s.latest && s.latest !== PAGE_DATE) { location.reload(); return; }
+        reflect(s);
+      })
+      .catch(function () { say("本地服务未响应", true); });
+  }
+
+  function tick() {
+    if (!on) return;
+    say("检查更新…");
+    fetch(API + "/api/refresh", {method: "POST", cache: "no-store"})
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!on) return;
+        if (j.status === "started" || j.status === "running") { say("更新中…"); poll(); }
+        else if (j.last_error) { say("更新失败：" + j.last_error, true); }
+        else { reflect(j); }
+      })
+      .catch(function () { say("本地服务未响应", true); });
+  }
+
+  function enable() {
+    on = true;
+    localStorage.setItem(KEY, "1");
+    paint();
+    tick();
+    if (timer) clearInterval(timer);
+    timer = setInterval(tick, PERIOD);
+  }
+  function disable() {
+    on = false;
+    localStorage.setItem(KEY, "0");
+    paint();
+    if (timer) { clearInterval(timer); timer = null; }
+    stopPolling();
+    say("自动更新已关闭");
+  }
+
+  btn.addEventListener("click", function () { on ? disable() : enable(); });
+
+  fetch(API + "/api/status", {cache: "no-store"})
+    .then(function (r) { return r.json(); })
+    .then(function (s) {
+      btn.disabled = false;
+      reflect(s);
+      if (localStorage.getItem(KEY) === "1") enable();
+    })
+    .catch(function () {
+      btn.disabled = true;
+      say("本地服务未响应：先双击「启动图表.bat」启动服务，再刷新本页", true);
+    });
+})();
+</script>"""
+
+
 def write_html(svg, rows):
-    latest = rows[-1]
     ratio_scale_max = max(nice_ticks(max(row["market_cap_to_gdp_pct"] for row in rows) * 1.03, target=7)[-1], 100)
     fed_scale_max = max(FED_RATE_AXIS_MAX, math.ceil(max(row["fed_funds_target_mid_pct"] for row in rows) * 2) / 2)
     tooltip_rows = json.dumps(
@@ -982,6 +1077,15 @@ def write_html(svg, rows):
         "</tr>"
         for row in rows
     )
+    page_date = rows[-1]["trading_date"]
+    autobar = (
+        '<div class="autobar" onpointerdown="event.stopPropagation()" onwheel="event.stopPropagation()">'
+        f'<span class="auto-state" id="autoState">数据截至 {page_date}</span>'
+        '<button type="button" id="autoBtn" class="auto-btn" aria-pressed="false" disabled>'
+        '自动更新：关</button>'
+        "</div>"
+    )
+    auto_js = AUTO_UPDATE_JS.replace("__API__", API_BASE).replace("__PAGE_DATE__", page_date)
     html_doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -990,7 +1094,7 @@ def write_html(svg, rows):
   <title>A股总市值880001/（上年GDP×80%）（日度交易日）</title>
   <style>
     body {{ margin: 0; background: #FAFAFB; color: #1F2430; font-family: 'Microsoft YaHei','Segoe UI',Arial,sans-serif; }}
-    main {{ max-width: 1440px; margin: 0 auto; padding: 12px; box-sizing: border-box; }}
+    main {{ max-width: 1440px; margin: 0 auto; padding: 12px 12px 12px; box-sizing: border-box; }}
     .zoom-tools {{ display: flex; align-items: center; gap: 10px; margin: 0 0 10px; color: #6F768A; font-size: 13px; flex-wrap: wrap; }}
     .zoom-tools button {{ border: 1px solid #CDD3E1; background: #FFFFFF; color: #1F2430; border-radius: 7px; padding: 6px 10px; cursor: pointer; font: inherit; }}
     .zoom-tools button:hover {{ border-color: #A98B14; color: #A98B14; }}
@@ -1010,6 +1114,13 @@ def write_html(svg, rows):
     th {{ background: #F0F2F6; position: sticky; top: 0; z-index: 1; }}
     .note {{ color: #6F768A; font-size: 13px; line-height: 1.6; }}
     .table-wrap {{ max-height: 540px; overflow: auto; border: 1px solid #E4E7EF; border-radius: 8px; }}
+     .autobar {{ position: absolute; top: 6.5%; right: 3.9%; transform: translateY(-50%); z-index: 50; display: flex; align-items: center; justify-content: flex-end; gap: 9px; flex-wrap: wrap; font-size: 12.5px; cursor: default; }}
+    .auto-btn {{ border: 1px solid #CDD3E1; background: #FFFFFF; color: #1F2430; border-radius: 7px; padding: 6px 11px; cursor: pointer; font: inherit; font-weight: 600; }}
+    .auto-btn:hover:not(:disabled) {{ border-color: #A98B14; color: #A98B14; }}
+    .auto-btn.on {{ background: #1F2430; border-color: #1F2430; color: #FFFFFF; }}
+    .auto-btn:disabled {{ cursor: not-allowed; color: #A7ADBB; background: #F6F7F9; border-color: #E6E9EE; }}
+    .auto-state {{ color: #6F768A; font-family: Consolas,'SF Mono',monospace; }}
+    .auto-state.warn {{ color: #C0392B; }}
   </style>
 </head>
 <body>
@@ -1022,7 +1133,7 @@ def write_html(svg, rows):
     <span>绿色节点为FOMC加/降息，悬停查看原因</span>
     <span id="zoomStatus" class="zoom-status"></span>
   </div>
-  <div class="chart" id="chart">{svg}<div class="hover-tooltip" id="hoverTooltip"></div></div>
+  <div class="chart" id="chart">{autobar}{svg}<div class="hover-tooltip" id="hoverTooltip"></div></div>
   <div class="table-wrap">
     <table>
       <thead><tr><th>交易日</th><th>横轴YYYYMM</th><th>交易日序号</th><th>市值/（上年GDP×80%）</th><th>A股总市值（万亿元）</th><th>上年GDP（万亿元）</th><th>Fed均值</th></tr></thead>
@@ -1713,6 +1824,7 @@ def write_html(svg, rows):
   render();
 }})();
 </script>
+{auto_js}
 </body>
 </html>
 """
