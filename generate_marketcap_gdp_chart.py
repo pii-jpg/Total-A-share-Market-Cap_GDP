@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 RAW_PATH = ROOT / "marketcap_gdp_raw.json"
+TURNOVER_PATH = ROOT / "turnover_daily.json"
 CSV_PATH = ROOT / "a_share_marketcap_gdp_match.csv"
 SVG_PATH = ROOT / "a_share_marketcap_gdp_match.svg"
 HTML_PATH = ROOT / "a_share_marketcap_gdp_match.html"
@@ -34,7 +35,14 @@ GDP_BENCHMARK_FACTOR = 0.80
 # 画布与绘图区几何：Python 端的 SVG 与 HTML 里的缩放/悬停脚本共用同一组数值，
 # 改布局只需改这里，避免两边坐标漂移。
 CHART_WIDTH = 1440
-CHART_HEIGHT = 720
+CHART_HEIGHT = 870
+CHART_ML = 88
+CHART_MR = 56
+PLOT_Y0 = 250
+PLOT_Y1 = 550
+# 每日成交额面板（紧接主图 x 轴标签下方）
+TURNOVER_Y0 = 620
+TURNOVER_Y1 = 770
 CHART_ML = 88
 CHART_MR = 56
 PLOT_Y0 = 250
@@ -222,6 +230,31 @@ def scale(domain_min, domain_max, range_min, range_max):
 
 
 def nice_ticks(max_value, target=7):
+    if max_value <= 0:
+        return [0]
+    raw_step = max_value / target
+    mag = 10 ** math.floor(math.log10(raw_step))
+    for mult in (1, 2, 2.5, 5, 10):
+        step = mult * mag
+        if raw_step <= step:
+            break
+    top = math.ceil(max_value / step) * step
+    count = round(top / step)
+    return [i * step for i in range(count + 1)]
+
+
+TURNOVER_AXIS_MAX = 4.0  # 万亿元：全期最高 3.94 万亿（2026-01-14），纵轴到 4 万亿为止
+TURNOVER_AXIS_TICKS = [0, 1, 2, 3, 4]
+
+
+def turnover_axis(rows):
+    """每日成交额面板的纵轴：固定 0–4 万亿（数据最高 3.94 万亿，不截顶）。"""
+    values = [row["turnover_trn_cny"] for row in rows if row.get("turnover_trn_cny") is not None]
+    if not values:
+        return None
+    if max(values) > TURNOVER_AXIS_MAX:
+        print(f"[warn] 成交额最高 {max(values):.2f} 万亿超过纵轴上限 {TURNOVER_AXIS_MAX}，将被截顶")
+    return list(TURNOVER_AXIS_TICKS), TURNOVER_AXIS_MAX
     if max_value <= 0:
         return [0]
     raw_step = max_value / target
@@ -524,6 +557,26 @@ def fed_step_points(rows, field_name, x_scale, y_scale):
     return points
 
 
+def load_turnover_map():
+    if not TURNOVER_PATH.exists():
+        return {}
+    payload = json.loads(TURNOVER_PATH.read_text(encoding="utf-8"))
+    return {key: float(value) for key, value in (payload.get("data") or {}).items()}
+
+
+def attach_turnover(rows):
+    mapping = load_turnover_map()
+    missing = 0
+    for row in rows:
+        value = mapping.get(row["trading_date"])
+        if value is None:
+            missing += 1
+        row["turnover_100m_cny"] = value
+        row["turnover_trn_cny"] = value / 10000 if value is not None else None
+    if missing:
+        print(f"[warn] {missing} 个交易日没有成交额（turnover_daily.json 未覆盖）")
+
+
 def load_trading_day_rows():
     payload = json.loads(RAW_PATH.read_text(encoding="utf-8"))
     rows = []
@@ -559,6 +612,7 @@ def load_trading_day_rows():
     for index, row in enumerate(rows):
         row["trading_day_index"] = index
     attach_fed_rates(rows)
+    attach_turnover(rows)
     return rows
 
 
@@ -577,6 +631,7 @@ def write_csv(rows):
         "market_cap_to_gdp_pct",
         "fed_funds_target_mid_pct",
         "close",
+        "turnover_100m_cny",
         "market_cap_source",
     ]
 
@@ -884,10 +939,52 @@ def make_svg(rows):
     elems.append(f'<circle id="latestFedPoint" cx="{latest_x:.1f}" cy="{latest_fed_y:.1f}" r="3.8" fill="{COLORS["panel"]}" stroke="{COLORS["fed"]}" stroke-width="1.8"/>')
     elems.append(svg_text(x1 + 10, latest_fed_label_y, fmt_rate_value(latest["fed_funds_target_mid_pct"], 2), 11, "fed", "700", "start", 'id="latestFedLabel" class="mono"'))
 
+    # ---- 每日成交额面板 ----
+    turn_axis = turnover_axis(rows)
+    if turn_axis:
+        turn_ticks, turn_max = turn_axis
+        y_scale_turn = scale(0, turn_max, TURNOVER_Y1, TURNOVER_Y0)
+        turn_points = [
+            (x(row["trading_day_index"]), y_scale_turn(row["turnover_trn_cny"]))
+            for row in rows
+            if row.get("turnover_trn_cny") is not None
+        ]
+        elems.append(
+            f'<rect x="{x0}" y="{TURNOVER_Y0}" width="{x1 - x0}" height="{TURNOVER_Y1 - TURNOVER_Y0}" '
+            f'fill="{COLORS["panel"]}" stroke="{COLORS["grid"]}"/>'
+        )
+        add_y_grid(elems, x0, x1, TURNOVER_Y0, TURNOVER_Y1, turn_ticks, y_scale_turn,
+                   lambda tick: f"{tick:g}万亿")
+        elems.append(svg_text(x0 + 10, TURNOVER_Y0 + 16, "每日成交额（万亿元）", 12, "muted"))
+        for level in (1.0, 2.0):
+            level_y = y_scale_turn(level)
+            elems.append(
+                f'<line x1="{x0}" y1="{level_y:.1f}" x2="{x1}" y2="{level_y:.1f}" '
+                f'stroke="{COLORS["blue"]}" stroke-width="1.1" stroke-dasharray="2 4"/>'
+            )
+        turn_ref_y = y_scale_turn(1.5)
+        elems.append(
+            f'<line x1="{x0}" y1="{turn_ref_y:.1f}" x2="{x1}" y2="{turn_ref_y:.1f}" '
+            f'stroke="{COLORS["gold"]}" stroke-width="1.4" stroke-dasharray="6 6"/>'
+        )
+        elems.append(svg_text(x0 + 12, turn_ref_y - 6, "1.5万亿参考线", 12, "gold"))
+        if turn_points:
+            area_parts = [f"M {x0:.2f} {TURNOVER_Y1:.2f}"]
+            area_parts.extend(f"L {px:.2f} {py:.2f}" for px, py in turn_points)
+            area_parts.append(f"L {turn_points[-1][0]:.2f} {TURNOVER_Y1:.2f} Z")
+            elems.append(
+                f'<path id="turnoverArea" d="{" ".join(area_parts)}" fill="{COLORS["blue"]}" opacity="0.16"/>'
+            )
+            elems.append(
+                f'<path id="turnoverPath" d="{line_path(turn_points)}" fill="none" '
+                f'stroke="{COLORS["blue"]}" stroke-width="1.3" opacity="0.9"/>'
+            )
+
     source_lines = [
         "数据来源：A股总市值 2011-10-19 起取通达信880001指数（1点=100亿元），此前为乐咕乐股原序列；GDP取年度国内生产总值。",
         "GDP 一律取上年数（如2026年用2025年GDP 140.19万亿元），不做当年增速外推；比值分母为上年GDP×80%，100%即市值达到上年GDP的80%。",
         "Fed利率为FOMC目标区间上下限平均值；利率变动原因按相应FOMC会后声明简要归纳。",
+        "每日成交额 = 上证综指(sh000001) + 深证综指(sz399106) 日线成交额之和（通达信日线 amount，亿元；与 880001 自带成交额相差约 0.6%）。",
     ]
     for offset, line in enumerate(source_lines):
         elems.append(svg_text(ml, height - 70 + offset * 19, line, 13, "muted"))
@@ -991,6 +1088,8 @@ AUTO_UPDATE_JS = r"""<script>
 def write_html(svg, rows):
     ratio_scale_max = max(nice_ticks(max(row["market_cap_to_gdp_pct"] for row in rows) * 1.03, target=7)[-1], 100)
     fed_scale_max = max(FED_RATE_AXIS_MAX, math.ceil(max(row["fed_funds_target_mid_pct"] for row in rows) * 2) / 2)
+    turnover_axis_pair = turnover_axis(rows)
+    turnover_scale_max = turnover_axis_pair[1] if turnover_axis_pair else 1
     tooltip_rows = json.dumps(
         [
             {
@@ -998,6 +1097,7 @@ def write_html(svg, rows):
                 "month": row["x_month"],
                 "close": row["close"],
                 "ratioPct": row["market_cap_to_gdp_pct"],
+                "turnover": row["turnover_trn_cny"],
                 "fedRate": row["fed_funds_target_mid_pct"],
             }
             for row in rows
@@ -1072,10 +1172,11 @@ def write_html(svg, rows):
         f"<td>{row['trading_day_index'] + 1}</td>"
         f"<td>{fmt_pct(row['market_cap_to_gdp'], 2)}</td>"
         f"<td>{fmt_num(row['market_cap_trn_cny'], 2)}</td>"
+        f"<td>{fmt_num(row['turnover_100m_cny'], 0)}</td>"
         f"<td>{fmt_num(row['gdp_trn_cny'], 2)}</td>"
         f"<td>{fmt_rate_value(row['fed_funds_target_mid_pct'], 2)}</td>"
         "</tr>"
-        for row in rows
+        for row in reversed(rows)
     )
     page_date = rows[-1]["trading_date"]
     autobar = (
@@ -1105,12 +1206,12 @@ def write_html(svg, rows):
     .hover-tooltip .date {{ font-family: Consolas,'SF Mono',monospace; font-weight: 700; }}
     .hover-tooltip .close {{ color: #F4D46B; font-family: Consolas,'SF Mono',monospace; font-weight: 700; }}
     .hover-tooltip .fed-rate {{ color: {COLORS["fed"]}; font-family: Consolas,'SF Mono',monospace; font-weight: 700; }}
+    .hover-tooltip .turnover {{ color: #9CC4FF; font-family: Consolas,'SF Mono',monospace; font-weight: 700; }}
     .hover-tooltip .fed-event {{ margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.24); }}
     .hover-tooltip .fed-action {{ color: #9BE4B7; font-weight: 700; }}
     .hover-tooltip .fed-reason {{ margin-top: 2px; color: #E7EBF2; font-size: 12px; line-height: 1.5; }}
     table {{ border-collapse: collapse; width: 100%; font-size: 13px; background: white; }}
-    th, td {{ border: 1px solid #E4E7EF; padding: 8px 10px; text-align: right; white-space: nowrap; }}
-    th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) {{ text-align: left; }}
+    th, td {{ border: 1px solid #E4E7EF; padding: 8px 10px; text-align: center; white-space: nowrap; }}
     th {{ background: #F0F2F6; position: sticky; top: 0; z-index: 1; }}
     .note {{ color: #6F768A; font-size: 13px; line-height: 1.6; }}
     .table-wrap {{ max-height: 540px; overflow: auto; border: 1px solid #E4E7EF; border-radius: 8px; }}
@@ -1136,7 +1237,7 @@ def write_html(svg, rows):
   <div class="chart" id="chart">{autobar}{svg}<div class="hover-tooltip" id="hoverTooltip"></div></div>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>交易日</th><th>横轴YYYYMM</th><th>交易日序号</th><th>市值/（上年GDP×80%）</th><th>A股总市值（万亿元）</th><th>上年GDP（万亿元）</th><th>Fed均值</th></tr></thead>
+      <thead><tr><th>交易日</th><th>横轴YYYYMM</th><th>交易日序号</th><th>市值/（上年GDP×80%）</th><th>A股总市值（万亿元）</th><th>每日成交额（亿元）</th><th>上年GDP（万亿元）</th><th>Fed均值</th></tr></thead>
       <tbody>{table_rows}</tbody>
     </table>
   </div>
@@ -1155,6 +1256,8 @@ def write_html(svg, rows):
   const zoomStatus = document.getElementById('zoomStatus');
   const ratioPath = document.getElementById('ratioPath');
   const fedRatePath = document.getElementById('fedRatePath');
+  const turnoverArea = document.getElementById('turnoverArea');
+  const turnoverPath = document.getElementById('turnoverPath');
   const stageBandLayer = document.getElementById('stageBandLayer');
   const stageLabelLayer = document.getElementById('stageLabelLayer');
   const downturnLayer = document.getElementById('downturnLayer');
@@ -1168,8 +1271,10 @@ def write_html(svg, rows):
   const svgNS = 'http://www.w3.org/2000/svg';
   const viewBox = {{ width: {CHART_WIDTH}, height: {CHART_HEIGHT} }};
   const plot = {{ x0: {CHART_ML}, x1: {CHART_WIDTH - CHART_MR}, y0: {PLOT_Y0}, y1: {PLOT_Y1} }};
+  const turnPlot = {{ y0: {TURNOVER_Y0}, y1: {TURNOVER_Y1} }};
   const yScale = {{ min: 0, max: {ratio_scale_max:g} }};
   const fedScale = {{ min: 0, max: {fed_scale_max:g} }};
+  const turnScale = {{ min: 0, max: {turnover_scale_max:g} }};
   const minWindow = 20;
   const panSpeed = 3;
   let viewStart = 0;
@@ -1184,6 +1289,10 @@ def write_html(svg, rows):
   const yFedOf = (ratePct) => {{
     const normalized = (ratePct - fedScale.min) / (fedScale.max - fedScale.min);
     return plot.y1 - normalized * (plot.y1 - plot.y0);
+  }};
+  const yTurnOf = (value) => {{
+    const normalized = (value - turnScale.min) / (turnScale.max - turnScale.min);
+    return turnPlot.y1 - normalized * (turnPlot.y1 - turnPlot.y0);
   }};
   const xOf = (index) => {{
     const span = Math.max(1, viewEnd - viewStart);
@@ -1211,12 +1320,12 @@ def write_html(svg, rows):
       rect: svgRect,
     }};
   }};
-  const inPlot = (point) => point.x >= plot.x0 && point.x <= plot.x1 && point.y >= plot.y0 && point.y <= plot.y1;
+  const inPlot = (point) => point.x >= plot.x0 && point.x <= plot.x1 && point.y >= plot.y0 && point.y <= turnPlot.y1;
   const formatPct = (value) => `${{Number(value).toFixed(2)}}%`;
 
   const hoverLine = document.createElementNS(svgNS, 'line');
   hoverLine.setAttribute('y1', plot.y0);
-  hoverLine.setAttribute('y2', plot.y1);
+  hoverLine.setAttribute('y2', turnPlot.y1);
   hoverLine.setAttribute('stroke', '#1F2430');
   hoverLine.setAttribute('stroke-width', '1.2');
   hoverLine.setAttribute('stroke-dasharray', '4 5');
@@ -1237,6 +1346,33 @@ def write_html(svg, rows):
       const prefix = parts.length ? 'L' : 'M';
       parts.push(`${{prefix}}${{xOf(index).toFixed(1)}} ${{yOf(row.ratioPct).toFixed(1)}}`);
     }}
+    return parts.join(' ');
+  }};
+
+  const turnoverPointsForView = () => {{
+    const {{ start, end }} = indexBounds();
+    const points = [];
+    for (let index = start; index <= end; index += 1) {{
+      const value = data[index].turnover;
+      if (value === null || value === undefined) continue;
+      points.push([xOf(index), yTurnOf(value)]);
+    }}
+    return points;
+  }};
+
+  const turnoverPathForView = () => {{
+    const points = turnoverPointsForView();
+    if (!points.length) return '';
+    return points.map(([x, y], i) => `${{i ? 'L' : 'M'}}${{x.toFixed(1)}} ${{y.toFixed(1)}}`).join(' ');
+  }};
+
+  const turnoverAreaForView = () => {{
+    const points = turnoverPointsForView();
+    if (!points.length) return '';
+    const parts = [`M${{points[0][0].toFixed(1)}} ${{turnPlot.y1}}`];
+    points.forEach(([x, y]) => parts.push(`L${{x.toFixed(1)}} ${{y.toFixed(1)}}`));
+    parts.push(`L${{points[points.length - 1][0].toFixed(1)}} ${{turnPlot.y1}}`);
+    parts.push('Z');
     return parts.join(' ');
   }};
 
@@ -1684,6 +1820,8 @@ def write_html(svg, rows):
     renderFedEvents();
     fedRatePath.setAttribute('d', fedPathForView());
     ratioPath.setAttribute('d', pathForView());
+    turnoverPath.setAttribute('d', turnoverPathForView());
+    turnoverArea.setAttribute('d', turnoverAreaForView());
     renderXAxis();
     renderExtrema();
     renderEndpoint();
@@ -1804,7 +1942,14 @@ def write_html(svg, rows):
     hoverLine.setAttribute('x2', lineX);
     hoverLine.setAttribute('opacity', '0.5');
 
-    tooltip.innerHTML = `<div class="date">${{row.date}}</div><div>百分比：<span class="close">${{formatPct(row.ratioPct)}}</span></div><div>Fed均值：<span class="fed-rate">${{formatPct(row.fedRate)}}</span></div>${{fedEventHtml}}`;
+    const turnoverText = row.turnover === null || row.turnover === undefined
+      ? 'n/a'
+      : `${{Number(row.turnover).toFixed(2)}} 万亿元`;
+    if (point.y >= turnPlot.y0) {{
+      tooltip.innerHTML = `<div class="date">${{row.date}}</div><div>成交额：<span class="turnover">${{turnoverText}}</span></div>`;
+    }} else {{
+      tooltip.innerHTML = `<div class="date">${{row.date}}</div><div>百分比：<span class="close">${{formatPct(row.ratioPct)}}</span></div><div>成交额：<span class="turnover">${{turnoverText}}</span></div><div>Fed均值：<span class="fed-rate">${{formatPct(row.fedRate)}}</span></div>${{fedEventHtml}}`;
+    }}
     tooltip.style.display = 'block';
 
     const tipRect = tooltip.getBoundingClientRect();

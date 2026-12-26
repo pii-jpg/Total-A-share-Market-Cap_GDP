@@ -1,8 +1,8 @@
 """把通达信 880001（A 股总市值，每点 100 亿元）更新到最新交易日。
 
 取数
-  pytdxdata（2026-09 通达信换协议后的新通道），显式 800 根/页分段拉取；单次大 count
-  的分页会偶发空洞，故不用库内置的整段接口。
+  pytdxdata 的 MAC 通道（adjust=QFQ）——标准通道 2026-12 起多台节点只回空壳，
+  改走 MAC（与 update_turnover_data.py 同一路）。显式 800 根/页分段拉取。
 
 落盘
   marketcap_gdp_raw.json 只追加：已存在的交易日一律不动，只补快照里晚于最后一条的
@@ -27,7 +27,8 @@ from datetime import date, datetime
 from pathlib import Path
 
 from pytdxdata import TdxData
-from pytdxdata.models import KlinePeriod
+from pytdxdata.config import get_mac_hosts
+from pytdxdata.models import Adjust, KlinePeriod
 
 ROOT = Path(__file__).resolve().parent
 RAW = ROOT / "marketcap_gdp_raw.json"
@@ -47,17 +48,34 @@ def parse_args():
 
 
 async def fetch_bars():
-    async with TdxData() as td:
-        bars = []
-        start = 0
-        for _ in range(MAX_PAGES):
-            batch = await td.get_bars("sh880001", KlinePeriod.DAY, start=start, count=PAGE_SIZE)
-            if not batch:
+    """走 MAC 通道取 880001 日线（标准通道 2026-12 起只回空壳）。"""
+    last_err = None
+    bars = []
+    for host in get_mac_hosts()[:6]:
+        try:
+            async with TdxData(mac_servers=[host], standard_servers=[], timeout=10) as td:
+                bars = []
+                start = 0
+                for _ in range(MAX_PAGES):
+                    batch = await td.get_bars(
+                        "sh880001", KlinePeriod.DAY, start=start, count=PAGE_SIZE, adjust=Adjust.QFQ
+                    )
+                    if not batch:
+                        break
+                    bars.extend(batch)
+                    start += len(batch)
+                    if len(batch) < PAGE_SIZE:
+                        break
+            if bars:
+                print(f"[主机] {host} · 880001 {len(bars)} 根")
                 break
-            bars.extend(batch)
-            start += len(batch)
-            if len(batch) < PAGE_SIZE:
-                break
+            raise RuntimeError("没取到日线")
+        except Exception as exc:  # noqa: BLE001 —— 换下一台
+            last_err = exc
+            print(f"[换主机] {host}: {type(exc).__name__}: {exc}")
+    else:
+        raise SystemExit(f"MAC 通道全失败：{last_err}")
+
     rows = {}
     for bar in bars:
         day = bar.trading_date if isinstance(bar.trading_date, str) else bar.datetime.strftime("%Y-%m-%d")
